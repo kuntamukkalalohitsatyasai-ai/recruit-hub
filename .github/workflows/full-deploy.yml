@@ -1,0 +1,200 @@
+name: Full Stack Deployment
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  deploy-frontend:
+    runs-on: ubuntu-latest
+    outputs:
+      website_url: ${{ steps.deploy.outputs.website_url }}
+      
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: npm ci
+      
+    - name: Build application
+      run: npm run build
+      env:
+        VITE_API_BASE_URL: ${{ secrets.API_BASE_URL || 'http://localhost:3001/api' }}
+        
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION || 'ap-south-2' }}
+        
+    - name: Deploy Frontend to S3
+      id: deploy
+      run: |
+        BUCKET_NAME="${{ secrets.S3_BUCKET_NAME || 'recruit-hub-frontend' }}"
+        REGION="${{ secrets.AWS_REGION || 'ap-south-2' }}"
+        
+        # Create bucket if not exists
+        aws s3 mb s3://$BUCKET_NAME --region $REGION || true
+        
+        # Configure for static hosting
+        aws s3 website s3://$BUCKET_NAME \
+          --index-document index.html \
+          --error-document index.html \
+          --region $REGION
+          
+        # Disable block public access
+        aws s3api put-public-access-block \
+          --bucket $BUCKET_NAME \
+          --public-access-block-configuration "BlockPublicAcls=false,IgnorePublicAcls=false,BlockPublicPolicy=false,RestrictPublicBuckets=false" \
+          --region $REGION
+          
+        # Set bucket policy
+        aws s3api put-bucket-policy \
+          --bucket $BUCKET_NAME \
+          --policy '{
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Sid": "PublicReadGetObject",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "s3:GetObject",
+                "Resource": "arn:aws:s3:::'$BUCKET_NAME'/*"
+              }
+            ]
+          }' \
+          --region $REGION
+          
+        # Upload files
+        aws s3 sync dist/ s3://$BUCKET_NAME/ --delete --region $REGION
+        
+        WEBSITE_URL="http://$BUCKET_NAME.s3-website-$REGION.amazonaws.com"
+        echo "website_url=$WEBSITE_URL" >> $GITHUB_OUTPUT
+        echo "🌐 Frontend deployed to: $WEBSITE_URL"
+
+  deploy-backend:
+    runs-on: ubuntu-latest
+    needs: deploy-frontend
+    outputs:
+      api_url: ${{ steps.deploy.outputs.api_url }}
+      
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install backend dependencies
+      run: |
+        cd backend
+        npm ci
+        
+    - name: Create deployment package
+      run: |
+        cd deploy-package
+        zip -r ../backend-deployment.zip . -x "node_modules/*" "*.log" "uploads/*"
+        
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+        
+    - name: Deploy Backend to EC2
+      id: deploy
+      run: |
+        INSTANCE_ID="${{ secrets.EC2_INSTANCE_ID }}"
+        if [ -z "$INSTANCE_ID" ]; then
+          echo "No EC2 instance ID provided. Skipping backend deployment."
+          exit 0
+        fi
+        
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --instance-ids $INSTANCE_ID \
+          --query 'Reservations[0].Instances[0].PublicIpAddress' \
+          --output text)
+          
+        # Upload deployment package
+        BUCKET_NAME="recruit-hub-deployments-$(date +%s)"
+        aws s3 mb s3://$BUCKET_NAME --region ${{ secrets.AWS_REGION || 'us-east-1' }}
+        aws s3 cp backend-deployment.zip s3://$BUCKET_NAME/backend-deployment.zip
+        
+        # Deploy via SSH
+        ssh -i ${{ secrets.EC2_SSH_KEY }} -o StrictHostKeyChecking=no ec2-user@$PUBLIC_IP << 'EOF'
+          # Update and install dependencies
+          sudo dnf update -y
+          curl -fsSL https://rpm.nodesource.com/setup_18.x | sudo bash -
+          sudo dnf install -y nodejs unzip
+          sudo npm install -g pm2
+          
+          # Install AWS CLI
+          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          unzip awscliv2.zip
+          sudo ./aws/install
+          
+          # Download and extract
+          aws s3 cp s3://$BUCKET_NAME/backend-deployment.zip .
+          unzip -o backend-deployment.zip
+          npm install
+          
+          # Create environment file
+          cat > .env << EOL
+          NODE_ENV=production
+          PORT=3001
+          DB_HOST=localhost
+          DB_PORT=3306
+          DB_USER=admin
+          DB_PASSWORD=admin123
+          DB_NAME=recruit_hub
+          JWT_SECRET=${{ secrets.JWT_SECRET || 'your-jwt-secret-here' }}
+          FRONTEND_URL=${{ needs.deploy-frontend.outputs.website_url }}
+          AWS_REGION=${{ secrets.AWS_REGION || 'us-east-1' }}
+          AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          S3_BUCKET_NAME=${{ secrets.S3_BUCKET_NAME || 'recruit-hub-images' }}
+          MAX_FILE_SIZE=10485760
+          ALLOWED_FILE_TYPES=image/jpeg,image/png,image/gif,image/webp
+          EOL
+          
+          # Restart application
+          pm2 stop recruit-hub-api || true
+          pm2 start ecosystem.config.js --env production
+          pm2 save
+        EOF
+        
+        # Cleanup
+        aws s3 rb s3://$BUCKET_NAME --force
+        
+        API_URL="http://$PUBLIC_IP:3001/api"
+        echo "api_url=$API_URL" >> $GITHUB_OUTPUT
+        echo "🔗 Backend deployed to: $API_URL"
+
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-frontend, deploy-backend]
+    if: always()
+    
+    steps:
+    - name: Deployment Summary
+      run: |
+        echo "🚀 **Deployment Complete!**"
+        echo ""
+        echo "🌐 **Frontend:** ${{ needs.deploy-frontend.outputs.website_url }}"
+        echo "🔗 **Backend API:** ${{ needs.deploy-backend.outputs.api_url }}"
+        echo ""
+        echo "📊 **Health Check:** ${{ needs.deploy-backend.outputs.api_url }}/health"
+        echo "🔑 **Default Admin:** admin@recruithub.com / admin123"

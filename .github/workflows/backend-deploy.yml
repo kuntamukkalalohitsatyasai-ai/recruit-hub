@@ -1,0 +1,138 @@
+name: Deploy Backend to EC2
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'backend/**'
+      - 'deploy-package/**'
+      - 'ecosystem.config.js'
+      - 'package.json'
+
+jobs:
+  deploy-backend:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: |
+        cd backend
+        npm ci
+        
+    - name: Create deployment package
+      run: |
+        cd deploy-package
+        zip -r ../backend-deployment.zip . -x "node_modules/*" "*.log" "uploads/*"
+        
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+        
+    - name: Get EC2 instance details
+      id: ec2-info
+      run: |
+        INSTANCE_ID="${{ secrets.EC2_INSTANCE_ID }}"
+        if [ -z "$INSTANCE_ID" ]; then
+          echo "No EC2 instance ID provided. Please set EC2_INSTANCE_ID secret."
+          exit 1
+        fi
+        
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --instance-ids $INSTANCE_ID \
+          --query 'Reservations[0].Instances[0].PublicIpAddress' \
+          --output text)
+          
+        echo "instance_id=$INSTANCE_ID" >> $GITHUB_OUTPUT
+        echo "public_ip=$PUBLIC_IP" >> $GITHUB_OUTPUT
+        
+    - name: Upload deployment package to S3
+      run: |
+        BUCKET_NAME="recruit-hub-deployments-$(date +%s)"
+        aws s3 mb s3://$BUCKET_NAME --region ${{ secrets.AWS_REGION || 'us-east-1' }}
+        aws s3 cp backend-deployment.zip s3://$BUCKET_NAME/backend-deployment.zip
+        echo "deployment_bucket=$BUCKET_NAME" >> $GITHUB_OUTPUT
+        
+    - name: Deploy to EC2
+      uses: appleboy/ssh-action@v1.0.3
+      with:
+        host: ${{ steps.ec2-info.outputs.public_ip }}
+        username: ec2-user
+        key: ${{ secrets.EC2_SSH_KEY }}
+        script: |
+          # Update system
+          sudo dnf update -y
+          
+          # Install Node.js if not present
+          if ! command -v node &> /dev/null; then
+            curl -fsSL https://rpm.nodesource.com/setup_18.x | sudo bash -
+            sudo dnf install -y nodejs
+          fi
+          
+          # Install PM2 if not present
+          if ! command -v pm2 &> /dev/null; then
+            sudo npm install -g pm2
+          fi
+          
+          # Install AWS CLI if not present
+          if ! command -v aws &> /dev/null; then
+            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+            unzip awscliv2.zip
+            sudo ./aws/install
+          fi
+          
+          # Download and extract deployment package
+          aws s3 cp s3://${{ steps.upload.outputs.deployment_bucket }}/backend-deployment.zip .
+          unzip -o backend-deployment.zip
+          
+          # Install dependencies
+          npm install
+          
+          # Create/update environment file
+          cat > .env << EOL
+          NODE_ENV=production
+          PORT=3001
+          DB_HOST=localhost
+          DB_PORT=3306
+          DB_USER=admin
+          DB_PASSWORD=admin123
+          DB_NAME=recruit_hub
+          JWT_SECRET=${{ secrets.JWT_SECRET || 'your-jwt-secret-here' }}
+          FRONTEND_URL=${{ secrets.FRONTEND_URL || 'http://localhost:8080' }}
+          AWS_REGION=${{ secrets.AWS_REGION || 'us-east-1' }}
+          AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          S3_BUCKET_NAME=${{ secrets.S3_BUCKET_NAME || 'recruit-hub-images' }}
+          MAX_FILE_SIZE=10485760
+          ALLOWED_FILE_TYPES=image/jpeg,image/png,image/gif,image/webp
+          EOL
+          
+          # Restart application
+          pm2 stop recruit-hub-api || true
+          pm2 start ecosystem.config.js --env production
+          pm2 save
+          
+          echo "Backend deployed successfully!"
+          echo "API URL: http://${{ steps.ec2-info.outputs.public_ip }}:3001/api"
+          echo "Health check: http://${{ steps.ec2-info.outputs.public_ip }}:3001/api/health"
+          
+    - name: Cleanup S3 deployment bucket
+      run: |
+        aws s3 rb s3://${{ steps.upload.outputs.deployment_bucket }} --force
+        
+    - name: Notify deployment success
+      run: |
+        echo "🚀 Backend deployed successfully!"
+        echo "API URL: http://${{ steps.ec2-info.outputs.public_ip }}:3001/api"
+        echo "Health check: http://${{ steps.ec2-info.outputs.public_ip }}:3001/api/health"

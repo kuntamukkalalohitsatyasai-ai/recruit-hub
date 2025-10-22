@@ -1,0 +1,28 @@
+#!/bin/bash
+
+echo "🔧 Fixing MySQL Connection"
+echo "========================="
+
+echo ""
+echo "Please run these commands in your terminal:"
+echo ""
+echo "1. First, try to connect to MySQL:"
+echo "   mysql -u root"
+echo ""
+echo "2. If that doesn't work, try:"
+echo "   sudo mysql"
+echo ""
+echo "3. Once in MySQL, run these commands:"
+echo "   ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'admin123';"
+echo "   FLUSH PRIVILEGES;"
+echo "   EXIT;"
+echo ""
+echo "4. Then test the connection:"
+echo "   mysql -u root -padmin123 -e 'SHOW DATABASES;'"
+echo ""
+echo "5. If that works, start the backend:"
+echo "   cd backend && npm run dev"
+echo ""
+echo "Alternative: If you want to use no password, try:"
+echo "sudo mysql -e \"ALTER USER 'root'@'localhost' IDENTIFIED BY ''; FLUSH PRIVILEGES;\""
+

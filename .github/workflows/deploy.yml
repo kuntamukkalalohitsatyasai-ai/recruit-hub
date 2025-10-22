@@ -1,0 +1,100 @@
+name: Deploy to S3
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: npm ci
+      
+    - name: Build application
+      run: npm run build
+      env:
+        VITE_API_BASE_URL: ${{ secrets.API_BASE_URL || 'http://localhost:3001/api' }}
+        
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION || 'ap-south-2' }}
+        
+    - name: Create S3 bucket if not exists
+      run: |
+        BUCKET_NAME="${{ secrets.S3_BUCKET_NAME || 'recruit-hub-frontend' }}"
+        aws s3 mb s3://$BUCKET_NAME --region ${{ secrets.AWS_REGION || 'ap-south-2' }} || true
+        
+    - name: Configure S3 for static hosting
+      run: |
+        BUCKET_NAME="${{ secrets.S3_BUCKET_NAME || 'recruit-hub-frontend' }}"
+        REGION="${{ secrets.AWS_REGION || 'ap-south-2' }}"
+        
+        # Enable static website hosting
+        aws s3 website s3://$BUCKET_NAME \
+          --index-document index.html \
+          --error-document index.html \
+          --region $REGION
+          
+        # Disable block public access
+        aws s3api put-public-access-block \
+          --bucket $BUCKET_NAME \
+          --public-access-block-configuration "BlockPublicAcls=false,IgnorePublicAcls=false,BlockPublicPolicy=false,RestrictPublicBuckets=false" \
+          --region $REGION
+          
+        # Set bucket policy for public read
+        aws s3api put-bucket-policy \
+          --bucket $BUCKET_NAME \
+          --policy '{
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Sid": "PublicReadGetObject",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "s3:GetObject",
+                "Resource": "arn:aws:s3:::'$BUCKET_NAME'/*"
+              }
+            ]
+          }' \
+          --region $REGION
+          
+    - name: Deploy to S3
+      run: |
+        BUCKET_NAME="${{ secrets.S3_BUCKET_NAME || 'recruit-hub-frontend' }}"
+        aws s3 sync dist/ s3://$BUCKET_NAME/ --delete --region ${{ secrets.AWS_REGION || 'ap-south-2' }}
+        
+    - name: Get website URL
+      run: |
+        BUCKET_NAME="${{ secrets.S3_BUCKET_NAME || 'recruit-hub-frontend' }}"
+        REGION="${{ secrets.AWS_REGION || 'ap-south-2' }}"
+        echo "🌐 Website deployed to: http://$BUCKET_NAME.s3-website-$REGION.amazonaws.com"
+        echo "website_url=http://$BUCKET_NAME.s3-website-$REGION.amazonaws.com" >> $GITHUB_OUTPUT
+        
+    - name: Comment deployment URL (for PRs)
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const output = '${{ steps.get-url.outputs.website_url }}';
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: `🚀 **Preview deployed!**\n\nWebsite URL: ${output}`
+          });
